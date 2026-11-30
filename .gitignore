@@ -66,3 +66,8 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# host-side DSP tests
+!tests/Makefile
+tests/.deps/
+tests/dsp_test
