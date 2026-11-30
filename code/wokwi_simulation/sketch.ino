@@ -2,7 +2,7 @@
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_SSD1306.h>
-#include <arduinoFFT.h>
+#include "tremor_dsp.h"  // shared DSP pipeline (needs arduinoFFT v2.x)
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
@@ -12,15 +12,8 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 Adafruit_MPU6050 mpu;
 
 
-const uint16_t samples = 128; 
-
-const double samplingFrequency = 50.0; 
-
-double vReal[samples];
-double vImag[samples];
-
-
-ArduinoFFT<double> FFT = ArduinoFFT<double>(vReal, vImag, samples, samplingFrequency);
+float bufX[tremor::SAMPLES], bufY[tremor::SAMPLES], bufZ[tremor::SAMPLES];
+tremor::Analyzer analyzer;
 
 const int GREEN_LED_PIN = 25; 
 const int RED_LED_PIN = 26;   
@@ -59,34 +52,22 @@ void setup() {
 }
 
 void loop() {
+  // 1. Collect 128 samples per axis at a strict 50 Hz sampling rate
+  uint32_t next = micros();
+  for (uint16_t i = 0; i < tremor::SAMPLES; i++) {
+    while ((int32_t)(micros() - next) < 0) { }
+    next += tremor::SAMPLE_PERIOD_US;
 
-  for (int i = 0; i < samples; i++) {
-    unsigned long microseconds = micros();
-    
     sensors_event_t a, g, temp;
     mpu.getEvent(&a, &g, &temp);
-
-    vReal[i] = a.acceleration.z;
-    vImag[i] = 0.0; 
-    
-    
-    while (micros() - microseconds < 20000) {
-
-    }
+    bufX[i] = a.acceleration.x;
+    bufY[i] = a.acceleration.y;
+    bufZ[i] = a.acceleration.z;
   }
 
-  FFT.windowing(vReal, samples, FFT_WIN_TYP_HAMMING, FFT_FORWARD); 
-  FFT.compute(vReal, vImag, samples, FFT_FORWARD); 
-  FFT.complexToMagnitude(vReal, vImag, samples); 
-  
-  double peakFrequency = FFT.majorPeak(vReal, samples, samplingFrequency);
-
-  
-  bool tremorDetected = false;
-  if (peakFrequency >= 4.0 && peakFrequency <= 6.0) {
-    tremorDetected = true;
-  }
-
+  // 2. Per-axis gravity removal, FFT, band-limited peak search, threshold, EMA
+  tremor::Result r = analyzer.process(bufX, bufY, bufZ);
+  bool tremorDetected = r.tremor;
 
   if (tremorDetected) {
     digitalWrite(RED_LED_PIN, HIGH);
@@ -96,14 +77,16 @@ void loop() {
     digitalWrite(GREEN_LED_PIN, HIGH);
   }
 
+  Serial.printf("Freq: %.2f Hz (raw %.2f, amp %.3f), tremor: %d\n",
+                r.shownFreq, r.rawFreq, r.amplitude, tremorDetected);
 
   display.clearDisplay();
   display.setCursor(0, 0);
   display.println("Tremor Quantifier");
-  
+
   display.setCursor(0, 20);
   display.print("Freq: ");
-  display.print(peakFrequency, 1);
+  display.print(r.shownFreq, 1);
   display.println(" Hz");
 
   display.setCursor(0, 40);
@@ -112,6 +95,6 @@ void loop() {
   } else {
     display.print("Status: Normal");
   }
-  
+
   display.display();
 }

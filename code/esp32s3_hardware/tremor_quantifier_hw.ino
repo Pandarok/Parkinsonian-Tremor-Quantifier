@@ -1,7 +1,7 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <arduinoFFT.h>   // v2.x
+#include "tremor_dsp.h"  // shared DSP pipeline (needs arduinoFFT v2.x)
 
 // ---------- OLED Display ----------
 #define SCREEN_WIDTH 128
@@ -26,19 +26,9 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 const float ACCEL_LSB_PER_G = 16384.0;  // ±2g range
 const float G_TO_MS2 = 9.80665;
 
-// ---------- FFT Configuration ----------
-const uint16_t samples = 128;
-const double samplingFrequency = 50.0;
-const uint32_t samplePeriodUs = 20000;
-
-// Noise floor threshold (m/s^2): below this value, frequency is set to 0
-const double AMP_THRESHOLD = 0.15;
-
-double vReal[samples];
-double vImag[samples];
-ArduinoFFT<double> FFT = ArduinoFFT<double>(vReal, vImag, samples, samplingFrequency);
-
-double shownFreq = 0.0;  // Exponentially smoothed frequency for display
+// ---------- Tremor analysis ----------
+float bufX[tremor::SAMPLES], bufY[tremor::SAMPLES], bufZ[tremor::SAMPLES];
+tremor::Analyzer analyzer;
 
 bool writeReg(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(MPU_ADDR);
@@ -124,73 +114,41 @@ void setup() {
 }
 
 void loop() {
-  // 1. Collect 128 samples at a strict 50 Hz sampling rate
+  // 1. Collect 128 samples per axis at a strict 50 Hz sampling rate
   uint32_t next = micros();
-  for (uint16_t i = 0; i < samples; i++) {
+  float ax = 0, ay = 0, az = 0;
+  for (uint16_t i = 0; i < tremor::SAMPLES; i++) {
     while ((int32_t)(micros() - next) < 0) { }
-    next += samplePeriodUs;
+    next += tremor::SAMPLE_PERIOD_US;
 
-    float ax = 0, ay = 0, az = 0;
-    readAccel(ax, ay, az);
-    vReal[i] = sqrt(ax * ax + ay * ay + az * az);
-    vImag[i] = 0.0;
+    // On a failed I2C read keep the previous sample instead of inserting a
+    // zero spike into the spectrum.
+    float x, y, z;
+    if (readAccel(x, y, z)) { ax = x; ay = y; az = z; }
+    bufX[i] = ax;
+    bufY[i] = ay;
+    bufZ[i] = az;
   }
 
-  // 2. Remove DC offset (gravity component)
-  double mean = 0;
-  for (uint16_t i = 0; i < samples; i++) mean += vReal[i];
-  mean /= samples;
-  for (uint16_t i = 0; i < samples; i++) vReal[i] -= mean;
+  // 2. Per-axis gravity removal, FFT, band-limited peak search, threshold, EMA
+  tremor::Result r = analyzer.process(bufX, bufY, bufZ);
 
-  // 3. Apply Hamming window and compute FFT
-  FFT.windowing(FFTWindow::Hamming, FFTDirection::Forward);
-  FFT.compute(FFTDirection::Forward);
-  FFT.complexToMagnitude();
-
-  // 4. Find dominant frequency peak
-  uint16_t k = 1;
-  double peakMag = 0;
-  for (uint16_t i = 1; i < samples / 2; i++) {
-    if (vReal[i] > peakMag) { peakMag = vReal[i]; k = i; }
-  }
-
-  // Refine peak frequency using parabolic interpolation
-  double delta = 0.0;
-  if (k > 1 && k < samples / 2 - 1) {
-    double a = vReal[k - 1], b = vReal[k], c = vReal[k + 1];
-    double denom = a - 2.0 * b + c;
-    if (denom != 0.0) delta = 0.5 * (a - c) / denom;
-  }
-  double rawFreq = (k + delta) * samplingFrequency / samples;
-  double amplitude = 2.0 * peakMag / (samples * 0.54);  // Magnitude used for noise threshold check
-
-  // 5. Zero out noise below threshold; otherwise apply EMA smoothing
-  if (amplitude < AMP_THRESHOLD) {
-    shownFreq = 0.0;
-  } else if (shownFreq == 0.0) {
-    shownFreq = rawFreq;
-  } else {
-    shownFreq = 0.6 * shownFreq + 0.4 * rawFreq;
-  }
-
-  // 6. Tremor band (4.0 - 6.0 Hz) -> Red LED, otherwise Green LED
-  bool tremorDetected = (shownFreq >= 4.0 && shownFreq <= 6.0);
-
-  digitalWrite(RED_LED_PIN, tremorDetected ? HIGH : LOW);
-  digitalWrite(GREEN_LED_PIN, tremorDetected ? LOW : HIGH);
+  // 3. Tremor band (4.0 - 6.0 Hz) -> Red LED, otherwise Green LED
+  digitalWrite(RED_LED_PIN, r.tremor ? HIGH : LOW);
+  digitalWrite(GREEN_LED_PIN, r.tremor ? LOW : HIGH);
 
   Serial.printf("Freq: %.2f Hz (raw %.2f, amp %.3f), tremor: %d\n",
-                shownFreq, rawFreq, amplitude, tremorDetected);
+                r.shownFreq, r.rawFreq, r.amplitude, r.tremor);
 
-  // 7. Update OLED display
+  // 4. Update OLED display
   display.clearDisplay();
   display.setCursor(0, 0);
   display.println("Tremor Quantifier");
   display.setCursor(0, 20);
   display.print("Freq: ");
-  display.print(shownFreq, 1);
+  display.print(r.shownFreq, 1);
   display.println(" Hz");
   display.setCursor(0, 44);
-  display.print(tremorDetected ? "TREMOR DETECTED!" : "Status: Normal");
+  display.print(r.tremor ? "TREMOR DETECTED!" : "Status: Normal");
   display.display();
 }
